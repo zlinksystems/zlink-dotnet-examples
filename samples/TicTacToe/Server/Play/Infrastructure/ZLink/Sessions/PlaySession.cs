@@ -35,8 +35,10 @@ internal sealed class PlaySession(IZLinkSessionContext context, ILogger<PlaySess
             boundActors.Length
         );
 
+        // --8<-- [start:session-disconnect-notify]
         foreach (var actor in boundActors)
             await actor.NotifyDisconnectedAsync(cancellationToken);
+        // --8<-- [end:session-disconnect-notify]
     }
 
     public ValueTask OnErrorAsync(ZLinkStreamError error, CancellationToken cancellationToken)
@@ -67,7 +69,7 @@ internal sealed class PlaySession(IZLinkSessionContext context, ILogger<PlaySess
             return;
 
         var actor = RequireSingleBoundActor($"relaying packet '{dispatch.PacketName}'");
-        await actor.RelayAsync(payload, cancellationToken);
+        await actor.RelayAsync(payload);
     }
 
     private IZLinkSessionActor RequireSingleBoundActor(string action)

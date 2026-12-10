@@ -2,6 +2,7 @@ using GameQuest.QuestMission.Application;
 using GameQuest.QuestMission.Infrastructure.Store;
 using GameQuest.Server.Configuration;
 using GameQuest.Shared;
+using Zlink.Framework.Contracts.Handlers;
 using Zlink.Framework.Contracts.Spots;
 
 namespace GameQuest.QuestMission.Infrastructure.ZLink.Spots.PlayerQuestSpot;
@@ -16,7 +17,7 @@ internal sealed class PlayerQuestSpot(
 ) : IZLinkInstanceSpot
 {
     public string PlayerId { get; private set; } = string.Empty;
-    private int Generation { get; set; }
+    private int RehydrationCount { get; set; }
     private bool ReplayEvidencePending { get; set; }
     public IZLinkInstanceSpotContext Context { get; } = context;
 
@@ -26,13 +27,14 @@ internal sealed class PlayerQuestSpot(
     public async ValueTask OnInitializeAsync(CancellationToken cancellationToken)
     {
         PlayerId = Context.SpotId;
-        Generation = await store.RecordOwnerRehydratedAsync(PlayerId, cancellationToken);
-        ReplayEvidencePending = Generation > 1;
+        RehydrationCount = await store.RecordOwnerRehydratedAsync(PlayerId, cancellationToken);
+        ReplayEvidencePending = RehydrationCount > 1;
         logger.LogInformation(
-            "gamequest-owner ready player={PlayerId} generation={Generation} node={NodeId}",
+            "gamequest-owner ready player={PlayerId} rehydrationCount={RehydrationCount} node={NodeId} objectGeneration={ObjectGeneration}",
             PlayerId,
-            Generation,
-            processor.MissionName
+            RehydrationCount,
+            processor.MissionName,
+            Context.ObjectGeneration
         );
     }
 
@@ -46,10 +48,11 @@ internal sealed class PlayerQuestSpot(
         _ = context;
         cleanupCancellationToken.ThrowIfCancellationRequested();
         logger.LogInformation(
-            "gamequest-owner closed player={PlayerId} generation={Generation} node={NodeId}",
+            "gamequest-owner closing-entered player={PlayerId} rehydrationCount={RehydrationCount} node={NodeId} objectGeneration={ObjectGeneration}",
             PlayerId,
-            Generation,
-            processor.MissionName
+            RehydrationCount,
+            processor.MissionName,
+            Context.ObjectGeneration
         );
         return ValueTask.CompletedTask;
     }
@@ -61,7 +64,8 @@ internal sealed class PlayerQuestSpot(
     {
         await processor.ProcessAsync(
             QuestContractMapper.ToDomain(message),
-            TakeReplayEvidenceGeneration(),
+            TakeReplayEvidenceRehydrationCount(),
+            Context.ObjectGeneration,
             cancellationToken
         );
     }
@@ -73,7 +77,8 @@ internal sealed class PlayerQuestSpot(
     {
         var projection = await processor.SyncAsync(
             request.PlayerId,
-            TakeReplayEvidenceGeneration(),
+            TakeReplayEvidenceRehydrationCount(),
+            Context.ObjectGeneration,
             cancellationToken
         );
         return new SyncQuestProgressRes(
@@ -81,12 +86,12 @@ internal sealed class PlayerQuestSpot(
         );
     }
 
-    private int? TakeReplayEvidenceGeneration()
+    private int? TakeReplayEvidenceRehydrationCount()
     {
         if (!ReplayEvidencePending)
             return null;
         ReplayEvidencePending = false;
-        return Generation;
+        return RehydrationCount;
     }
 }
 
@@ -94,14 +99,16 @@ internal sealed class PlayerQuestSpot(
 internal sealed class ClosePlayerQuestHandler
     : IZLinkSpotPacketHandler<PlayerQuestSpot, ClosePlayerQuestMsg>
 {
-    public async ValueTask HandleAsync(
+    public ValueTask HandleAsync(
         PlayerQuestSpot spot,
+        IZLinkMessageContext context,
         ClosePlayerQuestMsg message,
         CancellationToken cancellationToken
     )
     {
         _ = message;
-        await spot.Context.CloseAsync(cancellationToken);
+        _ = spot.Context.CloseAsync(cancellationToken);
+        return ValueTask.CompletedTask;
     }
 }
 
@@ -113,6 +120,7 @@ internal sealed class ApplyGameplayEventHandler
 {
     public ValueTask HandleAsync(
         PlayerQuestSpot spot,
+        IZLinkMessageContext context,
         GameplayMsg message,
         CancellationToken cancellationToken
     )
@@ -128,6 +136,7 @@ internal sealed class SyncQuestProgressHandler
 {
     public ValueTask<SyncQuestProgressRes> HandleAsync(
         PlayerQuestSpot spot,
+        IZLinkMessageContext context,
         SyncQuestProgressReq request,
         CancellationToken cancellationToken
     )

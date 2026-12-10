@@ -152,6 +152,17 @@ public sealed class ZoneSpot(
         _state.Enter(enter.PlayerId, enter.X, enter.Y, enter.IsBot);
         census.Record(ZoneId, _state.PlayerCount);
 
+        if (enter.IsBot && enter.InitialEntry)
+            logger.LogInformation(
+                "bot spawned. bot={PlayerId}, zone={ZoneId}, start=({X},{Y}), dir=({DirX},{DirY})",
+                enter.PlayerId,
+                ZoneId,
+                enter.X,
+                enter.Y,
+                actor.DirX,
+                actor.DirY
+            );
+
         // A brand-new entry learns its zone from JoinWorldRes, so only a zone *change*
         // is announced here. For a remote relocation the framework invokes this callback only
         // after the handoff commits, making the notification a safe boundary for the client's
@@ -159,7 +170,7 @@ public sealed class ZoneSpot(
         if (!enter.IsBot && !enter.InitialEntry)
             await actor
                 .Context.BoundSession.Send(new ZoneChangedNotify(enter.PlayerId, ZoneId))
-                .Async(cancellationToken);
+                .Async();
 
         logger.LogInformation(
             "zone spot: player entered. zone={ZoneId}, player={PlayerId}, bot={IsBot}, initial={InitialEntry}",
@@ -266,7 +277,7 @@ public sealed class ZoneSpot(
     {
         foreach (var playerId in ZoneTickUseCase.Bots(_state))
         {
-            await actors.SendToActor(playerId, new BotTickMsg()).Async(cancellationToken);
+            await actors.SendToActor(playerId, new BotTickMsg()).Async();
         }
     }
 
@@ -308,7 +319,7 @@ public sealed class ZoneSpot(
             {
                 // PlayerId is the global ActorId. Resolve the current owner for every
                 // delivery instead of retaining an Actor instance from a lifecycle callback.
-                await actors.SendToActor(playerId, message).Async(cancellationToken);
+                await actors.SendToActor(playerId, message).Async();
             }
             catch (Exception error)
             {

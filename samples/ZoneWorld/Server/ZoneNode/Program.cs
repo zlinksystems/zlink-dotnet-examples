@@ -76,7 +76,9 @@ builder.Services.AddZLinkFramework(options =>
         // Normal records the required key transitions. The runner redirects this process's
         // output to its per-run log file, so the flow evidence remains available without
         // relying on a console scroll.
+        // --8<-- [start:doc-monitoring-flow]
         .Diagnostics.SetLevel(ZLinkDiagnosticsLevel.Normal);
+    // --8<-- [end:doc-monitoring-flow]
     options.AddHandlersFromAssemblyOf(typeof(ZoneSpot));
 
     // The node that hosts no zone registers the broadcast subscriber and nothing else — no
@@ -113,8 +115,8 @@ builder.Services.AddZLinkFramework(options =>
             factory =>
                 factory
                     // Every eligible process requests all four global ZoneIds. Capacity is the
-                    // only placement input and limits each process to two local Zone Spot owners.
-                    .StableTypeLimit(2)
+                    // only placement input; readiness uses the same declared local capacity.
+                    .StableTypeLimit(node.ZoneCapacity)
                     .DisableRelocation()
         );
     // --8<-- [end:doc-zw-node-register]

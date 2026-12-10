@@ -33,7 +33,7 @@ builder.Services.AddZLinkFramework(options =>
 
     // --8<-- [start:channel-client-register]
     // This node opens an endpoint too. Both sides listen to become peers.
-    var mesh = options.AddRouteMesh("game").Listen("tcp://0.0.0.0:7202");
+    var mesh = options.AddRouteMesh("game").Listen("tcp://127.0.0.1:7202");
 
     // Client() means this node exposes no handler for the channel; it only calls.
     mesh.Channel("profile").Client();
@@ -55,7 +55,10 @@ builder.Services.AddZLinkFramework(options =>
     // --8<-- [start:fanout-publish-register]
     // The publisher keeps no subscriber list. Subscribers may come and go with
     // no change here.
-    options.AddFanoutChannel("broadcast").EnablePublisher("tcp://127.0.0.1:7212");
+    options
+        .AddFanoutChannel("broadcast")
+        .EnablePublisher("tcp://127.0.0.1:7212")
+        .SetNoDrop(true);
     // --8<-- [end:fanout-publish-register]
 
     // --8<-- [start:spot-client-register]
@@ -66,6 +69,14 @@ builder.Services.AddZLinkFramework(options =>
 });
 
 var app = builder.Build();
+
+app.MapGet(
+    "/ops/ready",
+    (IZLinkFrameworkRuntime runtime) =>
+        runtime.Status.IsReady
+            ? Results.Ok()
+            : Results.StatusCode(StatusCodes.Status503ServiceUnavailable)
+);
 
 // Maps a failed framework call to the status code that says what happened.
 // Without it every failure below reaches the host's default handler as a 500.
@@ -198,7 +209,7 @@ app.MapPost(
             if (message is null)
                 return Results.BadRequest();
 
-            await rooms.SendToSpot(roomId, message).Async(cancellationToken);
+            await rooms.SendToSpot(roomId, message).Async();
             imported++;
         }
 
@@ -228,7 +239,7 @@ app.MapPost(
     async (string playerId, IZLinkRouteClient route, CancellationToken cancellationToken) =>
     {
         // Returns as soon as the message is sent, with no reply to wait for.
-        await route.SendToChannel("profile", new RecordLogin(playerId)).Async(cancellationToken);
+        await route.SendToChannel("profile", new RecordLogin(playerId)).Async();
 
         return Results.Accepted();
     }
@@ -317,7 +328,7 @@ app.MapPost(
     ) =>
     {
         // The id is enough; the Framework resolves where the room currently runs.
-        await rooms.SendToSpot(roomId, message).Async(cancellationToken);
+        await rooms.SendToSpot(roomId, message).Async();
 
         return Results.Accepted();
     }
@@ -440,7 +451,7 @@ app.MapPost(
     ) =>
     {
         // Addressed by player id, like a room is by room id.
-        await players.SendToActor(playerId, message).Async(cancellationToken);
+        await players.SendToActor(playerId, message).Async();
 
         return Results.Accepted();
     }

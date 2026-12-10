@@ -10,15 +10,21 @@ places this code corrects the guide text, is [README.ko.md](README.ko.md).
 
 ## Prerequisites
 
+Bash blocks run on Linux, macOS, and WSL; PowerShell blocks run on Windows PowerShell 7. `cmd` is not supported.
+
 - **.NET SDK 8.0 or later** -- `dotnet --version` must report an `8.0.x` (or
   newer) SDK.
 - **Docker Desktop** (or another Docker Engine) -- rooms, queues, and players
   need a Location Store to record where they live. Channel messaging alone
   does not need one.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 docker run --rm -d -p 6379:6379 --name zlink-tutorial-dotnet-redis redis:7.2-alpine
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 docker run --rm -d -p 6379:6379 --name zlink-tutorial-dotnet-redis redis:7.2-alpine
@@ -39,9 +45,13 @@ nuget.org the same thing. Building inside the repository still references
 the `Zlink.Framework` package, and copying just this directory out still
 builds the same way.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 dotnet build Tutorial.sln -c Release
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 dotnet build Tutorial.sln -c Release
@@ -64,6 +74,8 @@ Start the Server in the background first, then the Client, which opens HTTP
 on top of it. Once both are ready, one request confirms they are connected,
 and this leaves that result in a file the next section reads.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 dotnet run --project Server/Server.csproj -c Release --no-build > server.log 2>&1 &
 echo $! > server.pid
@@ -73,8 +85,9 @@ for _ in $(seq 1 60); do
   curl -sf http://127.0.0.1:5080/players/warmup/profile >/dev/null 2>&1 && break
   sleep 1
 done
-curl -sf http://127.0.0.1:5080/players/p1/profile
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 $server = Start-Process dotnet -ArgumentList "run","--project","Server/Server.csproj","-c","Release","--no-build" `
@@ -87,24 +100,29 @@ for ($i = 0; $i -lt 60; $i++) {
   try { Invoke-RestMethod -Uri "http://127.0.0.1:5080/players/warmup/profile" -TimeoutSec 2 | Out-Null; break }
   catch { Start-Sleep -Seconds 1 }
 }
-Invoke-RestMethod -Uri "http://127.0.0.1:5080/players/p1/profile" | ConvertTo-Json -Compress
 ```
 
 ## Verify
+
+Examples smoke runs this block exactly as written.
 
 A `/players/p1/profile` response containing `"playerId":"p1"` means the Server and
 Client found each other (the same request "Run" issued). Once confirmed, stop both
 processes.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 curl -sf http://127.0.0.1:5080/players/p1/profile | grep -q '"playerId":"p1"'
-kill "$(cat client.pid)" "$(cat server.pid)" 2>/dev/null || true
+echo "tutorial-http=ok"
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 $profile = Invoke-RestMethod -Uri 'http://127.0.0.1:5080/players/p1/profile'
 if ($profile.playerId -ne 'p1') { throw "tutorial verify failed: $($profile | ConvertTo-Json -Compress)" }
-Get-Content client.pid, server.pid | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+Write-Output 'tutorial-http=ok'
 ```
 
 Each feature's own `curl` command under the Korean canonical's chapter
@@ -114,25 +132,73 @@ count as working. To check the whole tutorial the way CI does, follow
 in order -- its last line after every step passes is `all tutorial steps
 passed`.
 
+## Stop
+
+Stop the processes started by the Run section.
+
+**Linux · macOS · WSL — bash**
+
+```bash title="linux"
+for pid in "$(cat client.pid)" "$(cat server.pid)"; do
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill "$pid" 2>/dev/null || true
+done
+docker rm -f zlink-tutorial-dotnet-redis 2>/dev/null || true
+```
+
+**Windows — PowerShell 7**
+
+```powershell title="windows"
+Get-Content client.pid, server.pid | ForEach-Object {
+  if ($_ -match '^\d+$') { taskkill /PID $_ /T /F 2>$null | Out-Null }
+}
+Get-Job | Stop-Job -ErrorAction SilentlyContinue
+docker rm -f zlink-tutorial-dotnet-redis 2>$null | Out-Null
+# Same as `|| true` in the Linux block: a failed removal does not fail shutdown.
+$global:LASTEXITCODE = 0
+```
+
+## Opening it in an IDE
+
+Open `Tutorial.sln` in Rider or Visual Studio 2022 or 2026. Use a `Multiple startup projects`
+configuration with `Server` first and `Client` second, or run the projects individually in that
+order. Stop with the IDE's Stop button.
+
 ## Troubleshooting
 
 - **Docker is not running / cannot connect to Redis** -- start Docker Desktop
   (or your Docker Engine) and start Redis again with the `docker run` command
   under Prerequisites.
-- **Port 6379 is already in use** -- check whether an earlier run's Redis
-  container is still up with `docker ps`. Unlike the samples, this tutorial
-  uses a fixed `redis://127.0.0.1:6379`, so it expects exactly one such
-  container reused across runs (`docker rm -f zlink-tutorial-dotnet-redis`
-  then start it again for a clean state).
+- **Port 6379 is already in use** -- if `redis-cli -h 127.0.0.1 -p 6379 ping`
+  returns `PONG`, use the existing Redis and skip the `docker run` command
+  above. Stop any processes from a previous tutorial run, execute the
+  `zlink-tutorial:*` key cleanup command below, then restart the Server and
+  Client. When using an existing Redis, skip the `docker rm` command under
+  Stop.
 - **`dotnet` reports no compatible SDK** -- install the .NET 8.0 (or newer)
   SDK.
-- **RID registration is rejected with `RejectedConflict`** -- an earlier
-  run's stale keys are still in the same Redis. Clear only the keys this
-  tutorial uses (leave any other data in that Redis alone if you share it
-  with something else):
+- **Fixed RID reclaim waits before publication.** The wait starts when the
+  old owner lease is observed invalid, or when the descriptor is already
+  missing. This includes a restart after normal shutdown removed the
+  descriptor. The default fencing margin is five seconds, so publication
+  waits three times that margin (15 seconds) from the first observation. The
+  host remains `Preparing` during this wait and retries at the owner lease
+  renewal interval. After a forced stop, the previous owner lease can remain
+  valid for up to 30 seconds (the default TTL)
+  ([default owner lease settings](https://github.com/zlink-systems/zlink/blob/main/framework/doc/framework/common/spec/server/05-location-relocation/01-location-runtime.ko.md#L706-L714)),
+  making the earliest recreation about 45 seconds after the last successful
+  renewal started. Clearing only this tutorial's `zlink-tutorial:*` keys
+  avoids waiting for that stale lease; a missing descriptor still waits 15
+  seconds from its first observation. Leave other keys in that Redis intact:
 
   ```bash
   redis-cli --scan --pattern 'zlink-tutorial:*' | xargs -r redis-cli del
+  ```
+
+  On Windows, run this with `redis-cli` connected to the same Redis:
+
+  ```powershell
+  redis-cli --scan --pattern 'zlink-tutorial:*' | ForEach-Object { redis-cli DEL $_ | Out-Null }
   ```
 
 ## HttpClient
@@ -144,10 +210,14 @@ feature guides without referencing Framework internals.
 
 With Server and Client running, build and run it as follows:
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 dotnet build Tutorial.sln -c Release
 dotnet run --project HttpClient/HttpClient.csproj -c Release --no-build
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 dotnet build Tutorial.sln -c Release
@@ -160,7 +230,7 @@ The recorded output is:
 first request: p1 rookie
 request shaping: status 200 weight 2
 json body: player 200 room 4400f753-2bf4-45dc-aa7e-84714c27822e chat 202
-response kinds: typed 200 raw application/json; charset=utf-8 fetch anonymous
+response kinds: typed 200 raw application/json; charset=utf-8 fetch speedy-p2
 compressed response: 200 encoding-removed True
 redirect: 200 p1
 basic auth: without 401 with 200

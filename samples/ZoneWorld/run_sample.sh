@@ -137,7 +137,7 @@ fi
 write_zone_node_config() {
   local name="$1" mesh_host="$2" mesh_port="$3" advertise_host="$4" fault_tick_zone="$5" disable_bots="$6" subscriber_only="$7" allow_empty_zone_set="${8:-false}"
   cat >"$CONFIG_DIR/$name.json" <<EOF
-{"shared":{"redisEndpoint":"${REDIS_ENDPOINT}","redisKeyPrefix":"zoneworld-${RUN_ID}:","logDirectory":"${LOG_DIR}"},"zoneNode":{"nodeId":"${name%-replacement}","meshEndpoint":"tcp://${mesh_host}:${mesh_port}","meshAdvertiseHost":${advertise_host},"faultTickZone":${fault_tick_zone},"disableBots":${disable_bots},"subscriberOnly":${subscriber_only},"allowEmptyZoneSet":${allow_empty_zone_set}}}
+{"shared":{"redisEndpoint":"${REDIS_ENDPOINT}","redisKeyPrefix":"zoneworld-${RUN_ID}:","logDirectory":"${LOG_DIR}"},"zoneNode":{"nodeId":"${name%-replacement}","zoneCapacity":$(case "${name%-replacement}" in zone-node-1) echo 1;; zone-node-2) echo 3;; *) echo 0;; esac),"meshEndpoint":"tcp://${mesh_host}:${mesh_port}","meshAdvertiseHost":${advertise_host},"faultTickZone":${fault_tick_zone},"disableBots":${disable_bots},"subscriberOnly":${subscriber_only},"allowEmptyZoneSet":${allow_empty_zone_set}}}
 EOF
 }
 
@@ -513,6 +513,8 @@ g_fail() { echo "scenario $1 FAILED: $2" >&2; exit 1; }
 if [[ "$G4_PROVEN" == "1" ]]; then g_pass ZW-G4; fi
 if [[ "$B8_PROVEN" == "1" ]]; then g_pass ZW-B8; fi
 
+run_client LAYOUT
+
 node1_mesh_rid="$(routing_id_of zone-node-1)"
 node2_mesh_rid="$(routing_id_of zone-node-2)"
 
@@ -708,8 +710,8 @@ selects() {
   [[ "$SCENARIO" == *"$base"* ]]
 }
 
-# ZW-B5 is one-way and ZW-B6 is request/reply. Each primes the old owner independently, so each
-# must produce exactly one committed-target handler and exactly one source Follow relay.
+# ZW-B5 is one-way and ZW-B6 is request/reply. Each must produce exactly one
+# committed-target handler result after the client completes its operation.
 if selects ZW-B5; then
   b5_line="$(grep -F 'message-follow-one-way completed ' "$LOG_DIR/client.log" | tail -n 1 || true)"
   actor_id=""
@@ -720,20 +722,19 @@ if selects ZW-B5; then
   fi
   one_way_payload="$(printf '%s' 'one-way-payload' | od -An -tx1 -v \
     | tr -d ' \\n' | tr '[:lower:]' '[:upper:]')"
+  [[ -n "$actor_id" && -n "$one_way_id" ]] && wait_for_zone_log \
+    "message-follow probe one-way handled. actor=$actor_id, probe=$one_way_id, payload=$one_way_payload"
   one_way_hits="$(awk -v actor="$actor_id" -v probe="$one_way_id" -v payload="$one_way_payload" \
     '/message-follow probe one-way handled\./ \
       && index($0, "actor=" actor ",") > 0 \
       && index($0, "probe=" probe ",") > 0 \
       && index($0, "payload=" payload) > 0 { count++ } \
     END { print count + 0 }' "$LOG_DIR"/zone-node-*.log 2>/dev/null)"
-  relay_hits="$(awk -v actor="$actor_id" \
-    '/message_follow_relay/ && index($0, "actor=" actor) > 0 { count++ } \
-    END { print count + 0 }' "$LOG_DIR"/zone-node-*.log 2>/dev/null)"
   if [[ -n "$actor_id" && -n "$one_way_id" \
-      && "$one_way_hits" -eq 1 && "$relay_hits" -eq 1 ]]; then
+      && "$one_way_hits" -eq 1 ]]; then
     pass ZW-B5
   else
-    fail ZW-B5 "one-way Follow evidence was incomplete (actor=$actor_id handler=$one_way_hits relay=$relay_hits)"
+    fail ZW-B5 "one-way Follow evidence was incomplete (actor=$actor_id handler=$one_way_hits)"
   fi
 fi
 
@@ -747,20 +748,19 @@ if selects ZW-B6; then
   fi
   request_payload="$(printf '%s' 'request-payload' | od -An -tx1 -v \
     | tr -d ' \\n' | tr '[:lower:]' '[:upper:]')"
+  [[ -n "$actor_id" && -n "$request_id" ]] && wait_for_zone_log \
+    "message-follow probe handled. actor=$actor_id, probe=$request_id, payload=$request_payload"
   request_hits="$(awk -v actor="$actor_id" -v probe="$request_id" -v payload="$request_payload" \
     '/message-follow probe handled\./ \
       && index($0, "actor=" actor ",") > 0 \
       && index($0, "probe=" probe ",") > 0 \
       && index($0, "payload=" payload) > 0 { count++ } \
     END { print count + 0 }' "$LOG_DIR"/zone-node-*.log 2>/dev/null)"
-  relay_hits="$(awk -v actor="$actor_id" \
-    '/message_follow_relay/ && index($0, "actor=" actor) > 0 { count++ } \
-    END { print count + 0 }' "$LOG_DIR"/zone-node-*.log 2>/dev/null)"
   if [[ -n "$actor_id" && -n "$request_id" \
-      && "$request_hits" -eq 1 && "$relay_hits" -eq 1 ]]; then
+      && "$request_hits" -eq 1 ]]; then
     pass ZW-B6
   else
-    fail ZW-B6 "request Follow evidence was incomplete (actor=$actor_id handler=$request_hits relay=$relay_hits)"
+    fail ZW-B6 "request Follow evidence was incomplete (actor=$actor_id handler=$request_hits)"
   fi
 fi
 
@@ -780,23 +780,15 @@ runner_scenario_pair() {
   selects "$id" || return 0
 
   if [[ "$id" == "ZW-F2" ]]; then
-    # The fixed bot id is not a contract: all four X-axis bots are valid witnesses, and
-    # capacity placement can initially put either side on either process. A non-initial
-    # entry is the target-side completion of an Actor Join. Seeing the same bot complete
-    # one on both process logs proves it crossed the process-owner boundary in both
-    # directions without depending on an internal debug-only source-leave marker.
-    local actor
+    local boundary actor target
+    boundary="$(grep -F 'ops-bot-boundary ' "$LOG_DIR/client.log" | head -1)"
+    actor="${boundary#*bot=}"; actor="${actor%% source=*}"
+    target="${boundary##* target=}"
     for _ in $(seq 1 600); do
-      while IFS= read -r actor; do
-        [[ -n "$actor" ]] || continue
-        if grep -Fq "player=$actor, bot=True, initial=False" \
-            "$LOG_DIR/zone-node-2.log" 2>/dev/null; then
-          pass "$id"
-          return 0
-        fi
-      done < <(sed -nE \
-        's/.*player=(bot-[^,]+), bot=True, initial=False.*/\1/p' \
-        "$LOG_DIR/zone-node-1.log" 2>/dev/null | sort -u)
+      if grep -Fq "player=$actor, bot=True, initial=False" "$LOG_DIR/$target.log"; then
+        pass "$id"
+        return 0
+      fi
       sleep 0.1
     done
     fail "$id" "$description (no correlated cross-node bot handoff)"

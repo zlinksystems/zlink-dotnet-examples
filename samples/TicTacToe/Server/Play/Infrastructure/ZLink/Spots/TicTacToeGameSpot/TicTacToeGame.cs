@@ -74,6 +74,7 @@ internal sealed class TicTacToeGame(IZLinkSpotContext context, ILogger<TicTacToe
         return ValueTask.CompletedTask;
     }
 
+    // --8<-- [start:doc-disconnect-actor]
     public ValueTask OnDisconnectActorAsync(PlayActor actor, CancellationToken cancellationToken)
     {
         actor.MarkDisconnected();
@@ -84,6 +85,8 @@ internal sealed class TicTacToeGame(IZLinkSpotContext context, ILogger<TicTacToe
         );
         return ValueTask.CompletedTask;
     }
+
+    // --8<-- [end:doc-disconnect-actor]
 
     public async ValueTask<ZLinkSpotActorJoinResult> OnActorJoinAsync(
         string actorId,
@@ -264,7 +267,7 @@ internal sealed class TicTacToeGame(IZLinkSpotContext context, ILogger<TicTacToe
             recipients,
             async actor =>
             {
-                await actor.Context.BoundSession.Send(message).Async(cancellationToken);
+                await actor.Context.BoundSession.Send(message).Async();
             }
         );
     }
@@ -297,7 +300,7 @@ internal sealed class TicTacToeGame(IZLinkSpotContext context, ILogger<TicTacToe
             recipients,
             async actor =>
             {
-                await actor.Context.BoundSession.Send(message).Async(cancellationToken);
+                await actor.Context.BoundSession.Send(message).Async();
             }
         );
     }

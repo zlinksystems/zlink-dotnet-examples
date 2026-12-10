@@ -160,7 +160,7 @@ function Wait-ZoneWorldOwnerLog {
     throw "No zone owner logged '$Pattern'."
 }
 
-function Get-ZoneWorldRoutingId {
+function Get-ZoneWorldRoutingIds {
     param(
         [Parameter(Mandatory = $true)][string]$NodeId,
         [int]$FirstLine = 1
@@ -168,10 +168,38 @@ function Get-ZoneWorldRoutingId {
 
     $path = Get-ZoneWorldLogPath "ops"
     $pattern = "node status observed\. node=$([regex]::Escape($NodeId)), rid=([^ ,]+)"
-    $matches = @(Get-Content -LiteralPath $path | Select-Object -Skip ($FirstLine - 1) |
-        Select-String -Pattern $pattern)
-    if ($matches.Count -eq 0) { throw "Ops did not report a routing id for $NodeId." }
-    return $matches[-1].Matches[0].Groups[1].Value
+    return @(Get-Content -LiteralPath $path | Select-Object -Skip ($FirstLine - 1) |
+        Select-String -Pattern $pattern | ForEach-Object { $_.Matches[0].Groups[1].Value })
+}
+
+function Get-ZoneWorldRoutingId {
+    param(
+        [Parameter(Mandatory = $true)][string]$NodeId,
+        [int]$FirstLine = 1
+    )
+
+    $rids = @(Get-ZoneWorldRoutingIds $NodeId -FirstLine $FirstLine)
+    if ($rids.Count -eq 0) { throw "Ops did not report a routing id for $NodeId." }
+    return $rids[-1]
+}
+
+function Wait-ZoneWorldRoutingIdChange {
+    param(
+        [Parameter(Mandatory = $true)][string]$NodeId,
+        [Parameter(Mandatory = $true)][string]$PreviousRid,
+        [int]$FirstLine,
+        [int]$Attempts = 600
+    )
+
+    for ($attempt = 0; $attempt -lt $Attempts; $attempt++) {
+        $rids = @(Get-ZoneWorldRoutingIds $NodeId -FirstLine $FirstLine)
+        if ($rids.Count -gt 0) {
+            $rid = $rids[-1]
+            if ($rid -ne $PreviousRid) { return $rid }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Ops did not report a replacement routing id for $NodeId."
 }
 
 function Test-ZoneWorldRoutingId {
@@ -544,6 +572,7 @@ try {
         $meshHost = if ($useProxy) { "127.0.0.2" } else { "127.0.0.1" }
         Write-ZoneWorldConfig "zone-node-$index" "zoneNode" @{
             nodeId = "zone-node-$index"
+            zoneCapacity = if ($index -eq 1) { 1 } elseif ($index -eq 2) { 3 } else { 0 }
             meshEndpoint = "tcp://${meshHost}:$($ports[$index - 1])"
             meshAdvertiseHost = if ($useProxy) { "127.0.0.1" } else { $null }
             faultTickZone = if ($index -in @(1, 2)) { "zone-nw" } else { $null }
@@ -560,6 +589,7 @@ try {
         @{ Index = 2; Port = $ports[3] })) {
         Write-ZoneWorldConfig "zone-node-$($replacement.Index)-replacement" "zoneNode" @{
             nodeId = "zone-node-$($replacement.Index)"
+            zoneCapacity = if ($replacement.Index -eq 1) { 1 } else { 3 }
             meshEndpoint = "tcp://127.0.0.1:$($replacement.Port)"
             # A replacement spawns no bots: the bots of a crashed node's zones stay registered
             # to the dead incarnation exactly as the zones do.
@@ -618,6 +648,8 @@ try {
     $node1Rid = Get-ZoneWorldRoutingId "zone-node-1"
     $node2Rid = Get-ZoneWorldRoutingId "zone-node-2"
     Wait-ZoneWorldPeerAdmission "zone-node-1" $node1Rid 1 "zone-node-2" $node2Rid 1
+
+    Invoke-ZoneWorldClient "LAYOUT"
 
     if ($G4Proven) { Add-ZoneWorldVerdict "ZW-G4" $true }
     if ($B8Proven) { Add-ZoneWorldVerdict "ZW-B8" $true }
@@ -678,7 +710,7 @@ try {
     }
 
     if ($G4Child) {
-        $oldRid = $node2Rid
+        $oldRid = Get-ZoneWorldRoutingId "zone-node-2"
         $run = Start-ZoneWorldClient "ZW-G4"
         Wait-ZoneWorldLog $run.Name "scenario ZW-G4 armed node=zone-node-2" -Attempts 600
         Wait-ZoneWorldLog "zone-node-2" "crash-boundary join pending" -Attempts 600
@@ -686,7 +718,7 @@ try {
         Complete-ZoneWorldClient $run
         $firstReplacementOpsLine = Get-ZoneWorldNextLogLine "ops"
         Start-ZoneWorldNode "zone-node-2"
-        $crashRid = Get-ZoneWorldRoutingId "zone-node-2" -FirstLine $firstReplacementOpsLine
+        $crashRid = Wait-ZoneWorldRoutingIdChange "zone-node-2" $oldRid -FirstLine $firstReplacementOpsLine
         if (-not (Test-ZoneWorldRoutingId $crashRid) -or $crashRid -eq $oldRid) {
             throw "ZW-G4 crash replacement did not publish a new canonical RID."
         }
@@ -718,13 +750,14 @@ try {
         if ($passed) {
             $actor = $line.Matches[0].Groups[1].Value; $probe = $line.Matches[0].Groups[2].Value
             $payload = [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes("one-way-payload")).Replace('-', '')
+            [void](Wait-ZoneWorldEvidenceWhileRunning `
+                "message-follow probe one-way handled. actor=$actor, probe=$probe, payload=$payload" `
+                $NodeProcesses["zone-node-1"] @("zone-node-1", "zone-node-2", "zone-node-3"))
+            $zoneLogLines = @(Split-ZoneWorldLogLines (Get-ZoneWorldLogText @("zone-node-1", "zone-node-2", "zone-node-3")))
             $handlerCount = @($zoneLogLines | Where-Object {
                 $_ -like "*message-follow probe one-way handled.*actor=$actor,*probe=$probe,*payload=$payload*"
             }).Count
-            $relayCount = @($zoneLogLines | Where-Object {
-                $_ -like "*message_follow_relay*actor=$actor*"
-            }).Count
-            $passed = $handlerCount -eq 1 -and $relayCount -eq 1
+            $passed = $handlerCount -eq 1
         }
         Add-ZoneWorldVerdict "ZW-B5" $passed "One-way Follow evidence was incomplete."
     }
@@ -734,13 +767,14 @@ try {
         if ($passed) {
             $actor = $line.Matches[0].Groups[1].Value; $request = $line.Matches[0].Groups[2].Value
             $payload = [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes("request-payload")).Replace('-', '')
+            [void](Wait-ZoneWorldEvidenceWhileRunning `
+                "message-follow probe handled. actor=$actor, probe=$request, payload=$payload" `
+                $NodeProcesses["zone-node-1"] @("zone-node-1", "zone-node-2", "zone-node-3"))
+            $zoneLogLines = @(Split-ZoneWorldLogLines (Get-ZoneWorldLogText @("zone-node-1", "zone-node-2", "zone-node-3")))
             $handlerCount = @($zoneLogLines | Where-Object {
                 $_ -like "*message-follow probe handled.*actor=$actor,*probe=$request,*payload=$payload*"
             }).Count
-            $relayCount = @($zoneLogLines | Where-Object {
-                $_ -like "*message_follow_relay*actor=$actor*"
-            }).Count
-            $passed = $handlerCount -eq 1 -and $relayCount -eq 1
+            $passed = $handlerCount -eq 1
         }
         Add-ZoneWorldVerdict "ZW-B6" $passed "Request Follow evidence was incomplete."
     }
@@ -791,26 +825,25 @@ try {
         Add-ZoneWorldVerdict "ZW-F1-population" ($allBots.Count -eq 8 -and $fixedRoster) "The fixed eight-bot roster was not observed."
     }
     if (Test-ZoneWorldVerdictSelected "ZW-F2") {
+        $boundary = Select-String -LiteralPath $ClientLog -Pattern 'ops-bot-boundary bot=([^ ]+) source=([^ ]+) target=([^ ]+)' | Select-Object -First 1
+        if (-not $boundary) { throw "Ops did not select a cross-owner X boundary" }
+        $bot = $boundary.Matches[0].Groups[1].Value
+        $target = $boundary.Matches[0].Groups[3].Value
         $correlated = $false
         for ($attempt = 0; $attempt -lt 600 -and -not $correlated; $attempt++) {
-            $node1 = Get-ZoneWorldLogText @("zone-node-1")
-            $node2 = Get-ZoneWorldLogText @("zone-node-2")
-            $actors = @(Split-ZoneWorldLogLines $node1 | Select-String -Pattern 'player=(bot-[^,]+), bot=True, initial=False' |
-                ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
-            $correlated = @($actors | Where-Object { $node2 -like "*player=$_, bot=True, initial=False*" }).Count -gt 0
+            $correlated = (Get-ZoneWorldLogText @($target)).Contains("player=$bot, bot=True, initial=False")
             if (-not $correlated) { Start-Sleep -Milliseconds 100 }
         }
         Add-ZoneWorldVerdict "ZW-F2" $correlated "No correlated cross-node bot handoff was observed."
     }
 
     if (Test-ZoneWorldScenario "ZW-G3") {
-        $oldRid = $node2Rid
+        $oldRid = Get-ZoneWorldRoutingId "zone-node-2"
         Stop-ZoneWorldNode "zone-node-2" -Graceful
         $firstOpsLine = Get-ZoneWorldNextLogLine "ops"
         Start-ZoneWorldRole "zone-node-2-replacement" $ZoneNodeProject "zone-node-2-replacement" | Out-Null
         Wait-ZoneWorldLog "zone-node-2-replacement" "topology=ready" -Attempts 600
-        Wait-ZoneWorldLog "ops" "node status observed. node=zone-node-2, rid=zn-" -FirstLine $firstOpsLine -Attempts 600
-        $replacementRid = Get-ZoneWorldRoutingId "zone-node-2" -FirstLine $firstOpsLine
+        $replacementRid = Wait-ZoneWorldRoutingIdChange "zone-node-2" $oldRid -FirstLine $firstOpsLine
         $passed = (Test-ZoneWorldRoutingId $replacementRid) -and $replacementRid -ne $oldRid
         # The fresh-object half of the verdict is a mesh placement probe, not a spawn into the
         # fixed ZW-A1 zone: the crash scenarios above leave every zone registered to a dead

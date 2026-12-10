@@ -5,8 +5,10 @@ using Bingo.Server.Play.Infrastructure.ZLink.Spots.BingoRoomSpot.Notifications;
 using Bingo.Shared.Contracts;
 using Microsoft.Extensions.Logging;
 using Zlink.Framework.Contracts.Channels;
+using Zlink.Framework.Contracts.Errors;
 using Zlink.Framework.Contracts.Messaging;
 using Zlink.Framework.Contracts.Spots;
+using Zlink.Framework.Contracts.Timers;
 
 namespace Bingo.Server.Play.Infrastructure.ZLink.Spots.BingoRoomSpot;
 
@@ -25,13 +27,25 @@ internal sealed class BingoRoom(
     private readonly Dictionary<string, PlayerActor> _actors = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingJoin> _pendingJoins = new(StringComparer.Ordinal);
     private bool _cleanupStarted;
+    private IZLinkTimer? _drawTimer;
+    private IZLinkTimer? _closeTimer;
+    private bool _closeRequested;
     private BingoRoomGame? _game = new(context.SpotId, DefaultSettings);
     private PlayerActor? _observerActor;
+    private int? _announcedRewardDrawSeq;
     private BingoRoomSettings _settings = DefaultSettings;
 
     internal bool IsReadyToDraw => _game?.IsReadyToDraw == true;
 
     public IZLinkSpotContext Context { get; } = context;
+
+    internal bool TryRequestClose()
+    {
+        if (_closeRequested)
+            return false;
+        _closeRequested = true;
+        return true;
+    }
 
     internal (BingoRoomSettings Settings, BingoRoomState State) CaptureRelocationState()
     {
@@ -62,14 +76,27 @@ internal sealed class BingoRoom(
         return ValueTask.CompletedTask;
     }
 
-    public ValueTask OnClosingAsync(
+    public async ValueTask OnInitializeAsync(CancellationToken cancellationToken)
+    {
+        if (_game is { Status: not BingoRoomStatus.Finished })
+            _drawTimer = await Context.AddTimer<Handlers.BingoRoomDrawTimerHandler>(
+                "bingo-draw",
+                TimeSpan.FromMilliseconds(200),
+                cancellationToken: cancellationToken
+            );
+    }
+
+    public async ValueTask OnClosingAsync(
         ZLinkSpotClosingContext context,
         CancellationToken cleanupCancellationToken
     )
     {
         _ = context;
         cleanupCancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.CompletedTask;
+        if (_drawTimer is not null)
+            await _drawTimer.CancelAsync();
+        if (_closeTimer is not null)
+            await _closeTimer.CancelAsync();
     }
 
     public async ValueTask OnJoinedActorAsync(
@@ -87,26 +114,44 @@ internal sealed class BingoRoom(
             actor.SetDisplayName(join.DisplayName);
             actor.JoinRoom(join.RoomId);
             _observerActor = actor;
+            _announcedRewardDrawSeq = null;
+            // Observation receives results only while the game room is alive.
+            GetBingoObservationRes observation;
+            try
+            {
+                observation = await Context
+                    .Outbound.RequestToSpot(join.RoomId, new GetBingoObservationReq())
+                    .Async<GetBingoObservationRes>(cancellationToken);
+            }
+            catch (ZLinkFrameworkException error)
+                when (error.Kind == ZLinkFrameworkErrorKind.NotFound)
+            {
+                return;
+            }
+            await actor
+                .Context.BoundSession.Send(
+                    new BingoObservationStateNotify { State = observation.State }
+                )
+                .Async();
+            if (
+                observation.State.Status != BingoRoomStatus.Finished
+                && observation.Reward is { } reward
+            )
+                await AnnounceRewardAsync(reward, cancellationToken);
+            else
+                Context.RelocationReady().Defer();
         }
         else
         {
             // --8<-- [start:doc-bingo-room-join]
-            GetPlayerRecordRes record;
-            try
-            {
-                // Yield releases the Spot execution turn while the API owns the player record lookup.
-                record = await Context
-                    .Outbound.RequestToChannel(
-                        SampleNames.ApiChannel,
-                        new GetPlayerRecordReq { ActorId = actor.ActorId }
-                    )
-                    .Yield<GetPlayerRecordRes>(cancellationToken);
-            }
-            catch
-            {
-                _pendingJoins.Remove(actor.ActorId);
-                throw;
-            }
+            // Yield releases the Spot execution turn while the API owns the player record lookup.
+            var record = await Context
+                .Outbound.RequestToChannel(
+                    SampleNames.ApiChannel,
+                    new GetPlayerRecordReq { ActorId = actor.ActorId }
+                )
+                .Yield<GetPlayerRecordRes>(cancellationToken);
+            // --8<-- [end:doc-bingo-room-join]
 
             if (
                 !_pendingJoins.TryGetValue(actor.ActorId, out var resumed)
@@ -119,7 +164,6 @@ internal sealed class BingoRoom(
                 await Context.LeaveActorAsync(actor, cancellationToken);
                 return;
             }
-            // --8<-- [end:doc-bingo-room-join]
 
             _pendingJoins.Remove(actor.ActorId);
             actor.SetDisplayName(join.DisplayName);
@@ -147,10 +191,7 @@ internal sealed class BingoRoom(
         if (_game is not null && _game.Status == BingoRoomStatus.Running)
             await actor
                 .Context.BoundSession.Send(new BingoGameStartedNotify { State = _game.Snapshot() })
-                .Async(cancellationToken);
-
-        if (_settings.IsObserver)
-            Context.RelocationReady().Defer();
+                .Async();
     }
 
     public async ValueTask OnLeaveActorAsync(PlayerActor actor, CancellationToken cancellationToken)
@@ -184,8 +225,12 @@ internal sealed class BingoRoom(
         )
             _observerActor = null;
         logger.LogInformation("bingo-lifecycle room-leave actor={ActorId}", actor.ActorId);
-        if (_actors.Count == 0 && _observerActor is null)
-            _ = await Context.CloseAsync(cancellationToken);
+        if (_actors.Count == 0 && _observerActor is null && _closeTimer is null)
+            _closeTimer = await Context.AddTimer<Handlers.BingoRoomCloseTimerHandler>(
+                "bingo-room-close",
+                TimeSpan.FromMilliseconds(1),
+                cancellationToken: cancellationToken
+            );
     }
 
     public ValueTask OnDisconnectActorAsync(PlayerActor actor, CancellationToken cancellationToken)
@@ -251,10 +296,13 @@ internal sealed class BingoRoom(
         return RequireGame().DrawNextNumber();
     }
 
+    // --8<-- [start:doc-relocation-ready]
     internal void DeferRelocationAtRoundBoundary()
     {
         Context.RelocationReady().Defer();
     }
+
+    // --8<-- [end:doc-relocation-ready]
 
     internal async ValueTask PublishAsync(
         BingoGameChange change,
@@ -268,7 +316,7 @@ internal sealed class BingoRoom(
             eventMapper.Map(change.Events, _actors),
             cancellationToken
         );
-        if (change.State.Status == BingoRoomStatus.Finished && change.State.Winners.Count > 0)
+        if (RewardFor(change.State) is { } reward)
         {
             logger.LogInformation(
                 "bingo reward: publishing. room={RoomId}, actor={ActorId}, item={ItemId}, nodeRid={NodeRid}",
@@ -279,19 +327,7 @@ internal sealed class BingoRoom(
             );
             // --8<-- [start:doc-bingo-reward-publish]
             await Context
-                .Outbound.Publish(
-                    SampleNames.RoomChannel,
-                    SampleNames.RewardTopic,
-                    new BingoRewardAcquiredEvent
-                    {
-                        RoomId = change.State.RoomId,
-                        ActorId = change.State.Winners[0],
-                        DrawSeq = change.State.DrawSeq,
-                        ItemId = BingoRewardItems.GoldenDauberId,
-                        ItemName = BingoRewardItems.GoldenDauberName,
-                        Rarity = BingoRewardItems.LegendaryRarity,
-                    }
-                )
+                .Outbound.Publish(SampleNames.RoomChannel, SampleNames.RewardTopic, reward)
                 .Async(cancellationToken);
             // --8<-- [end:doc-bingo-reward-publish]
             logger.LogInformation(
@@ -323,6 +359,9 @@ internal sealed class BingoRoom(
         }
         foreach (var actor in actors)
             await Context.LeaveActorAsync(actor, cancellationToken);
+        // Cancellation completes after the current timer callback returns.
+        if (_drawTimer is { } timer)
+            _ = timer.CancelAsync();
     }
 
     // --8<-- [end:doc-bingo-room-cleanup]
@@ -350,6 +389,7 @@ internal sealed class BingoRoom(
             !_settings.IsObserver
             || _observerActor is null
             || !string.Equals(message.RoomId, _settings.ObservedRoomId, StringComparison.Ordinal)
+            || message.DrawSeq == _announcedRewardDrawSeq
         )
         {
             logger.LogInformation(
@@ -385,7 +425,8 @@ internal sealed class BingoRoom(
                     Rarity = message.Rarity,
                 }
             )
-            .Async(cancellationToken);
+            .Async();
+        _announcedRewardDrawSeq = message.DrawSeq;
         Context.RelocationReady().Defer();
     }
 
@@ -411,6 +452,30 @@ internal sealed class BingoRoom(
             actor.ActorId
         );
         return true;
+    }
+
+    internal GetBingoObservationRes Observation()
+    {
+        var state = RequireGame().Snapshot();
+        var response = new GetBingoObservationRes { State = state };
+        if (RewardFor(state) is { } reward)
+            response.Reward = reward;
+        return response;
+    }
+
+    private static BingoRewardAcquiredEvent? RewardFor(BingoRoomState state)
+    {
+        if (state.Status != BingoRoomStatus.Finished || state.Winners.Count == 0)
+            return null;
+        return new BingoRewardAcquiredEvent
+        {
+            RoomId = state.RoomId,
+            ActorId = state.Winners[0],
+            DrawSeq = state.DrawSeq,
+            ItemId = BingoRewardItems.GoldenDauberId,
+            ItemName = BingoRewardItems.GoldenDauberName,
+            Rarity = BingoRewardItems.LegendaryRarity,
+        };
     }
 
     private BingoRoomGame RequireGame()

@@ -8,13 +8,19 @@
 
 ## 전제 조건
 
+bash 블록은 Linux·macOS·WSL에서, PowerShell 블록은 Windows PowerShell 7에서 실행한다. `cmd`는 지원하지 않는다.
+
 - **.NET SDK 8.0 이상** — `dotnet --version`이 `8.0.x` 이상 SDK를 보고해야 한다.
 - **Docker Desktop**(또는 다른 Docker Engine) — 방·queue·player는 위치를 기록할
   Location Store가 있어야 동작한다. Channel 메시징에는 필요 없다.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 docker run --rm -d -p 6379:6379 --name zlink-tutorial-dotnet-redis redis:7.2-alpine
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 docker run --rm -d -p 6379:6379 --name zlink-tutorial-dotnet-redis redis:7.2-alpine
@@ -33,9 +39,13 @@ tutorial은 공개된 `Zlink.Framework` NuGet 패키지만 참조한다. `zlink-
 저장소에서 빌드해도 `Zlink.Framework` package를 참조하며, 이 디렉터리만 복사해도
 빌드할 수 있다.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 dotnet build Tutorial.sln -c Release
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 dotnet build Tutorial.sln -c Release
@@ -55,6 +65,8 @@ dotnet build Tutorial.sln -c Release -p:ZLinkTutorialUseLocalSource=true
 Server를 백그라운드 process로 먼저 실행하고, Client가 HTTP를 제공한다. 연결이 준비되면
 요청으로 상태를 확인하고 결과를 다음 절에서 읽을 파일에 기록한다.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 dotnet run --project Server/Server.csproj -c Release --no-build > server.log 2>&1 &
 echo $! > server.pid
@@ -64,8 +76,9 @@ for _ in $(seq 1 60); do
   curl -sf http://127.0.0.1:5080/players/warmup/profile >/dev/null 2>&1 && break
   sleep 1
 done
-curl -sf http://127.0.0.1:5080/players/p1/profile
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 $server = Start-Process dotnet -ArgumentList "run","--project","Server/Server.csproj","-c","Release","--no-build" `
@@ -78,23 +91,28 @@ for ($i = 0; $i -lt 60; $i++) {
   try { Invoke-RestMethod -Uri "http://127.0.0.1:5080/players/warmup/profile" -TimeoutSec 2 | Out-Null; break }
   catch { Start-Sleep -Seconds 1 }
 }
-Invoke-RestMethod -Uri "http://127.0.0.1:5080/players/p1/profile" | ConvertTo-Json -Compress
 ```
 
 ## 검증
 
+examples-smoke는 이 블록을 그대로 실행한다.
+
 `/players/p1/profile` 응답에 `"playerId":"p1"`이 있으면 Server와 Client 연결이 준비된
 상태다("실행" 절과 같은 요청이다). 확인 후 두 process를 종료한다.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 curl -sf http://127.0.0.1:5080/players/p1/profile | grep -q '"playerId":"p1"'
-kill "$(cat client.pid)" "$(cat server.pid)" 2>/dev/null || true
+echo "tutorial-http=ok"
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 $profile = Invoke-RestMethod -Uri 'http://127.0.0.1:5080/players/p1/profile'
 if ($profile.playerId -ne 'p1') { throw "tutorial verify failed: $($profile | ConvertTo-Json -Compress)" }
-Get-Content client.pid, server.pid | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+Write-Output 'tutorial-http=ok'
 ```
 
 "## 단계" 아래 각 기능의 curl 명령도 적힌 응답을 반환해야 한다. 전체를 자동으로 확인하려면
@@ -103,22 +121,67 @@ Get-Content client.pid, server.pid | ForEach-Object { Stop-Process -Id $_ -Force
 passed`다.
 
 
+## 종료
+
+실행 절에서 시작한 process를 종료한다.
+
+**Linux · macOS · WSL — bash**
+
+```bash title="linux"
+for pid in "$(cat client.pid)" "$(cat server.pid)"; do
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill "$pid" 2>/dev/null || true
+done
+docker rm -f zlink-tutorial-dotnet-redis 2>/dev/null || true
+```
+
+**Windows — PowerShell 7**
+
+```powershell title="windows"
+Get-Content client.pid, server.pid | ForEach-Object {
+  if ($_ -match '^\d+$') { taskkill /PID $_ /T /F 2>$null | Out-Null }
+}
+Get-Job | Stop-Job -ErrorAction SilentlyContinue
+docker rm -f zlink-tutorial-dotnet-redis 2>$null | Out-Null
+# Linux 블록의 `|| true`와 같다. 지울 컨테이너가 없어도 종료는 성공이다.
+$global:LASTEXITCODE = 0
+```
+
+## IDE에서 열기
+
+Rider 또는 Visual Studio 2022·2026에서 `Tutorial.sln`을 연다. `Server`를 먼저, `Client`를
+다음으로 하는 `Multiple startup projects` 구성으로 함께 실행하거나 각 project를 그 순서로
+개별 실행한다. 종료는 IDE의 Stop 버튼으로 한다.
+
 ## 문제 해결
 
 - **Docker가 실행 중이 아니다 / Redis에 연결할 수 없다** — Docker Desktop(또는
   Docker Engine)을 시작하고 위 "전제 조건"의 `docker run` 명령으로 Redis를 다시
   실행한다.
-- **6379 포트가 이미 쓰이고 있다** — 이전 실행의 Redis 컨테이너가 아직 떠 있는지
-  `docker ps`로 확인한다. 이 tutorial은 샘플과 달리 고정된 `redis://127.0.0.1:6379`를
-  사용하므로 container를 재사용한다(`docker rm -f zlink-tutorial-dotnet-redis`로
-  제거한 뒤 다시 실행하면 깨끗한 상태로 시작한다).
+- **6379 포트가 이미 쓰이고 있다** — `redis-cli -h 127.0.0.1 -p 6379 ping`의 응답이
+  `PONG`이면 기존 Redis를 사용할 수 있다. 이 경우 위 `docker run` 명령을 생략하고,
+  이전 tutorial process를 종료한 뒤 아래 `zlink-tutorial:*` 키 정리 명령을 실행한다.
+  그런 다음 Server와 Client를 다시 실행한다. 기존 Redis를 사용했다면 "종료" 절의
+  `docker rm` 명령은 실행하지 않는다.
 - **`dotnet`이 호환되는 SDK가 없다고 한다** — .NET 8.0 이상 SDK를 설치한다.
-- **RID 등록이 `RejectedConflict`로 거부된다** — 이전 실행이 남긴 오래된 키가 같은
-  Redis에 남아 있을 때 나타난다. 이 tutorial이 쓰는 키만 골라 지운다(다른 곳에
-  같은 Redis를 쓰고 있다면 그 데이터는 건드리지 않는다).
+- **Fixed RID 재claim은 게시 전에 대기한다.** 이전 owner lease가 무효라고 확인되거나
+  descriptor가 Missing인 첫 관찰부터 대기를 시작한다. 정상 종료로 descriptor를 지운 뒤
+  재시작할 때도 적용된다. 기본 fencing margin은 5초이므로 첫 관찰부터 세 배인 15초 뒤에
+  게시한다. 이 동안 host는 `Preparing`에 머물며 owner lease renew interval마다 다시 claim한다.
+  강제 종료에서는 이전 owner lease가 기본 TTL 30초 동안 유효할 수 있어
+  ([owner lease 기본값](https://github.com/zlink-systems/zlink/blob/main/framework/doc/framework/common/spec/server/05-location-relocation/01-location-runtime.ko.md#L706-L714)),
+  기본 설정의 가장 이른 재생성 시점은 마지막 성공 갱신 요청 시작 후 약 45초다. 아래 명령으로
+  이 tutorial의 `zlink-tutorial:*` 키만 삭제하면 만료 전 owner lease 대기는 피할 수 있지만,
+  Missing descriptor의 첫 관찰부터 15초 대기는 적용된다. 같은 Redis의 다른 키는 지우지 않는다.
 
   ```bash
   redis-cli --scan --pattern 'zlink-tutorial:*' | xargs -r redis-cli del
+  ```
+
+  Windows에서는 같은 Redis에 연결된 `redis-cli`로 다음 명령을 실행한다.
+
+  ```powershell
+  redis-cli --scan --pattern 'zlink-tutorial:*' | ForEach-Object { redis-cli DEL $_ | Out-Null }
   ```
 
 ## 프로젝트
@@ -262,12 +325,23 @@ dotnet run --project StreamClient/StreamClient.csproj
 ```
 connected: True
 round trip: 33ms          # STREAM request/reply
-bound player: p1          # 연결을 player에 묶는다
-pushed: speedy            # player가 그 연결로 밀어 준다
+actor bound: p1
+bound player: p1          # 연결에 Actor가 하나인 상태
+pushed: speedy, actor: p1 # connector에서 handle 없이 전송·수신
+actor bound: p2
+bound player: p2          # 같은 연결에 두 번째 캐릭터를 묶는다
+actor handle: p1
+actor handle: p2
+received actor id: p1
+received actor id: p2
+pushed: speedy-p1, actor: p1
+pushed: speedy-p2, actor: p2
 ```
 
-`pushed`는 client가 nickname 변경 요청의 응답이 아닌 **player가 연결로 보낸 알림**을 받았음을
-나타낸다.
+`pushed`는 nickname 변경 요청의 응답이 아닌 **각 player가 같은 연결로 보낸 알림**이다.
+첫 요청은 Actor가 하나라 connector에서 handle 없이 보낸다. 둘을 묶은 뒤에는 Actor handle로
+대상을 지정하고 handle별 수신 callback으로 알림을 받는다. connector 수신 callback에서도
+`ActorId`를 읽어 같은 알림의 발신 Actor를 구분할 수 있다.
 
 ### 9. HTTP client
 
@@ -277,10 +351,14 @@ pushed: speedy            # player가 그 연결로 밀어 준다
 
 Server와 Client를 실행한 상태에서 다음 명령으로 빌드하고 실행한다.
 
+**Linux · macOS · WSL — bash**
+
 ```bash title="linux"
 dotnet build Tutorial.sln -c Release
 dotnet run --project HttpClient/HttpClient.csproj -c Release --no-build
 ```
+
+**Windows — PowerShell 7**
 
 ```powershell title="windows"
 dotnet build Tutorial.sln -c Release
@@ -293,7 +371,7 @@ dotnet run --project HttpClient/HttpClient.csproj -c Release --no-build
 first request: p1 rookie
 request shaping: status 200 weight 2
 json body: player 200 room 4400f753-2bf4-45dc-aa7e-84714c27822e chat 202
-response kinds: typed 200 raw application/json; charset=utf-8 fetch anonymous
+response kinds: typed 200 raw application/json; charset=utf-8 fetch speedy-p2
 compressed response: 200 encoding-removed True
 redirect: 200 p1
 basic auth: without 401 with 200
@@ -413,6 +491,9 @@ curl http://127.0.0.1:5080/status
 | `session-actor-bind` | `Server/Sessions/AuthenticateHandler.cs` |
 | `session-actor-relay` | `Server/Sessions/GameSession.cs` |
 | `session-actor-client` | `StreamClient/Program.cs` |
+| `single-actor-send` | `StreamClient/Program.cs` |
+| `actor-id-receive` | `StreamClient/Program.cs` |
+| `actor-handle-per-handle-receive` | `StreamClient/Program.cs` |
 | `http-client-create` | `HttpClient/Program.cs` |
 | `http-first-request` | `HttpClient/Program.cs` |
 | `http-request-shaping` | `HttpClient/Program.cs` |

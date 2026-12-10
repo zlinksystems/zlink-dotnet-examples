@@ -60,6 +60,7 @@ public static class Scenarios
             StringComparer.OrdinalIgnoreCase
         )
         {
+            ["LAYOUT"] = Layout,
             ["ZW-B4"] = B4BorderSnapshotExpiry,
             ["ZW-B8"] = B8SessionRouteSealTimeoutReconnect,
             ["ZW-C2"] = C2NodeDisconnected,
@@ -966,6 +967,39 @@ public static class Scenarios
 
     // --- Track C: observing the nodes ----------------------------------------
 
+    private static async ValueTask Layout(ClientOptions options, CancellationToken ct)
+    {
+        await using var ops = await OpsClient.ConnectAsync(options.OpsEndpoint, ct);
+        var observed = await ops.WatchNodesAsync(ct);
+        var zones = observed.Nodes.SelectMany(node => node.Zones).ToArray();
+        ZlinkStreamAssert.Ensure(
+            observed.Nodes.Count == 2
+                && zones.Length == ZoneTopology.Zones.Count()
+                && zones.ToHashSet(StringComparer.Ordinal).SetEquals(ZoneTopology.Zones),
+            "Ops must report every ZoneId exactly once"
+        );
+        foreach (var node in observed.Nodes)
+            Console.WriteLine(
+                $"ops-zone-owner node={node.NodeId} zones={string.Join(',', node.Zones)}"
+            );
+        foreach (
+            var pair in AdjacentZonePairs.Where(pair =>
+                CrossingCoordinates(pair.Source, pair.Target).Source.Y
+                == CrossingCoordinates(pair.Source, pair.Target).Target.Y
+            )
+        )
+        {
+            var source = observed.Nodes.Single(node => node.Zones.Contains(pair.Source)).NodeId;
+            var target = observed.Nodes.Single(node => node.Zones.Contains(pair.Target)).NodeId;
+            if (source == target)
+                continue;
+            var bot = pair.Source == ZoneIds.NorthWest ? BotIds.NorthWestX : BotIds.SouthWestX;
+            Console.WriteLine($"ops-bot-boundary bot={bot} source={source} target={target}");
+            return;
+        }
+        throw new ScenarioFailure("Ops layout has no cross-owner X boundary");
+    }
+
     private static async ValueTask C1WatchNodes(ClientOptions options, CancellationToken ct)
     {
         await using var ops = await OpsClient.ConnectAsync(options.OpsEndpoint, ct);
@@ -1814,6 +1848,11 @@ public static class Scenarios
         var targetNodeId = nodes
             .Nodes.Single(node => node.Zones.Contains(pair.TargetZoneId, StringComparer.Ordinal))
             .NodeId;
+        var droppedWait = ops
+            .Connector.WaitFor<NodeStatusNotify>()
+            .Where(message => message.Payload.NodeId == targetNodeId && !message.Payload.Connected)
+            .Timeout(TimeSpan.FromSeconds(60))
+            .Async(ct);
         var expiredWait = source
             .Connector.WaitFor<ZoneStateNotify>()
             .Where(message =>
@@ -1823,7 +1862,7 @@ public static class Scenarios
             .Timeout(TimeSpan.FromSeconds(60))
             .Async(ct);
         Console.WriteLine($"scenario ZW-B4 armed node={targetNodeId}");
-
+        await droppedWait;
         var expired = (await expiredWait).Payload;
         ZlinkStreamAssert.Ensure(
             expired.Players.All(player => player.PlayerId != targetId),
@@ -1876,28 +1915,52 @@ public static class Scenarios
         var targetNodeId = NodeIds.East;
         try
         {
-            // Status payloads have no incarnation token, so accept ready only after this
-            // connection observes the old node leave.
+            // Consume status in arrival order so readiness before the stop cannot be reused.
+            var observationTimeout = TimeSpan.FromSeconds(20);
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var targetStopped = ops
                 .Connector.WaitFor<NodeStatusNotify>()
-                .Where(message =>
-                    message.Payload.NodeId == targetNodeId && !message.Payload.Connected
-                )
-                .Timeout(TimeSpan.FromSeconds(20))
+                .Timeout(observationTimeout)
                 .Async(ct);
             Console.WriteLine("scenario ZW-E5 restore armed");
-            await targetStopped;
+            for (; ; )
+            {
+                var node = (await targetStopped).Payload;
+                if (node.NodeId == targetNodeId && !node.Connected)
+                    break;
+                var remaining =
+                    observationTimeout - System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                ZlinkStreamAssert.Ensure(
+                    remaining > TimeSpan.Zero,
+                    "E5 stopped status observation timed out"
+                );
+                targetStopped = ops
+                    .Connector.WaitFor<NodeStatusNotify>()
+                    .Timeout(remaining)
+                    .Async(ct);
+            }
+            started = System.Diagnostics.Stopwatch.GetTimestamp();
             var replacementReady = ops
                 .Connector.WaitFor<NodeStatusNotify>()
-                .Where(message =>
-                    message.Payload.NodeId == targetNodeId
-                    && message.Payload.Registered
-                    && message.Payload.Connected
-                )
-                .Timeout(TimeSpan.FromSeconds(20))
+                .Timeout(observationTimeout)
                 .Async(ct);
             Console.WriteLine("scenario ZW-E5 replacement waiting");
-            await replacementReady;
+            for (; ; )
+            {
+                var node = (await replacementReady).Payload;
+                if (node.NodeId == targetNodeId && node.Registered && node.Connected)
+                    break;
+                var remaining =
+                    observationTimeout - System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                ZlinkStreamAssert.Ensure(
+                    remaining > TimeSpan.Zero,
+                    "E5 replacement status observation timed out"
+                );
+                replacementReady = ops
+                    .Connector.WaitFor<NodeStatusNotify>()
+                    .Timeout(remaining)
+                    .Async(ct);
+            }
             var diagnostics = await ops.DiagnoseAsync(targetNodeId, ct);
             ZlinkStreamAssert.Ensure(
                 diagnostics.Error is null,
@@ -2038,26 +2101,19 @@ public static class Scenarios
                 await resetObserved;
             ZlinkStreamAssert.Ensure(!reset.Enabled, $"{nodeId} starts outside maintenance");
         }
-        await using var player = await GameClient.ConnectAsync(options, Unique("f4"), ct);
-        await player.JoinWorldAsync(ct);
-
-        var boundary = (
-            await player
-                .Connector.WaitFor<ZoneStateNotify>()
-                .Where(message => FindAboutToCross(message.Payload) is not null)
-                .Timeout(TimeSpan.FromSeconds(30))
-                .Async(ct)
-        ).Payload;
-        var botAtBoundary =
-            FindAboutToCross(boundary)
-            ?? throw new ScenarioFailure("the boundary observation lost its bot");
-        var sourceZone = botAtBoundary.ZoneId;
-        var targetZone = string.Equals(sourceZone, ZoneIds.NorthWest, StringComparison.Ordinal)
-            ? ZoneIds.NorthEast
-            : ZoneIds.NorthWest;
-        var targetNodeId = observed
-            .Nodes.Single(node => node.Zones.Contains(targetZone, StringComparer.Ordinal))
-            .NodeId;
+        var targetNode = observed.Nodes.Single(node =>
+            !node.Zones.Contains(ZoneIds.NorthWest, StringComparer.Ordinal)
+        );
+        var targetZone = targetNode.Zones.First(zone =>
+            zone is ZoneIds.NorthEast or ZoneIds.SouthWest
+        );
+        var targetNodeId = targetNode.NodeId;
+        var (botSuffix, coordinate) = targetZone switch
+        {
+            ZoneIds.NorthEast => ("-x", (Func<PlayerView, int>)(bot => bot.X)),
+            ZoneIds.SouthWest => ("-y", bot => bot.Y),
+            _ => throw new InvalidOperationException("No adjacent cross-owner zone was found."),
+        };
 
         var enabledObserved = ops
             .Connector.WaitFor<NodeStatusNotify>()
@@ -2065,45 +2121,73 @@ public static class Scenarios
             .Timeout(OpsStatusObservationTimeout)
             .Async(ct);
         var enabled = await ops.SetMaintenanceAsync(targetNodeId, enabled: true, ct);
-        if (enabled.Error is null)
-            await enabledObserved;
+        ZlinkStreamAssert.Ensure(
+            enabled.Error is null && enabled.Enabled,
+            "the destination node enters maintenance before the boundary observation"
+        );
+        await enabledObserved;
         try
         {
-            // The next X step enters the maintained destination. A rejected entry reverses
-            // the direction, so the same bot must move away from the boundary afterwards.
-            var botId = botAtBoundary.PlayerId;
-            var peak = botAtBoundary.X;
+            // The player joins the unaffected north-west node after the destination node has
+            // reported maintenance. Its STREAM session starts when the bot observation starts.
+            await using var player = await GameClient.ConnectAsync(options, Unique("f4"), ct);
+            await player.JoinWorldAsync(ct);
 
-            // It is refused at the boundary and walks back the way it came.
-            var reversed = (
-                await player
-                    .Connector.WaitFor<ZoneStateNotify>()
-                    .Where(message =>
+            var previousPosition = new Dictionary<string, int>(StringComparer.Ordinal);
+            long lastObservedTick = -1;
+            string? approachingBotId = null;
+            var peak = 0;
+            // A newer north-west snapshot must show a bot advancing to the cross-owner
+            // boundary and then moving back. Both observations use this one public wait.
+            await player
+                .Connector.WaitFor<ZoneStateNotify>()
+                .Where(message =>
+                {
+                    var state = message.Payload;
+                    if (state.ZoneId != ZoneIds.NorthWest || state.Tick <= lastObservedTick)
+                        return false;
+                    lastObservedTick = state.Tick;
+
+                    if (approachingBotId is not null)
                     {
-                        var x = BotX(message.Payload, botId);
-                        if (x is null)
+                        var bot = state.Players.FirstOrDefault(bot =>
+                            bot.PlayerId == approachingBotId
+                        );
+                        if (bot is null)
                             return false;
-                        if (string.Equals(sourceZone, ZoneIds.NorthWest, StringComparison.Ordinal))
+                        var position = coordinate(bot);
+                        if (position > peak)
+                            peak = position;
+                        return position < peak;
+                    }
+
+                    foreach (var bot in state.Players)
+                    {
+                        if (
+                            !bot.IsBot
+                            || !bot.PlayerId.EndsWith(botSuffix, StringComparison.Ordinal)
+                            || bot.ZoneId != ZoneIds.NorthWest
+                        )
+                            continue;
+                        var position = coordinate(bot);
+                        var advancing =
+                            previousPosition.TryGetValue(bot.PlayerId, out var before)
+                            && position > before;
+                        previousPosition[bot.PlayerId] = position;
+                        if (
+                            advancing
+                            && position + ZoneWorldSpec.BotStep >= ZoneWorldSpec.ZoneSplit
+                        )
                         {
-                            if (x > peak)
-                                peak = x.Value;
-                            return x < peak;
+                            approachingBotId = bot.PlayerId;
+                            peak = position;
+                            break;
                         }
-
-                        if (x < peak)
-                            peak = x.Value;
-                        return x > peak;
-                    })
-                    .Timeout(TimeSpan.FromSeconds(30))
-                    .Async(ct)
-            ).Payload;
-
-            ZlinkStreamAssert.Ensure(
-                string.Equals(sourceZone, ZoneIds.NorthWest, StringComparison.Ordinal)
-                    ? BotX(reversed, botId) < peak
-                    : BotX(reversed, botId) > peak,
-                "a bot refused entry to a node under maintenance turns around"
-            );
+                    }
+                    return false;
+                })
+                .Timeout(TimeSpan.FromSeconds(30))
+                .Async(ct);
         }
         finally
         {
@@ -2119,29 +2203,6 @@ public static class Scenarios
                 await disabledObserved;
         }
     }
-
-    private static int? BotX(ZoneStateNotify state, string botId) =>
-        state.Players.FirstOrDefault(p => p.PlayerId == botId)?.X;
-
-    /// <summary>
-    /// An X-patrolling bot (its id ends in "-x", §2.7) whose next step crosses either side of
-    /// the vertical boundary. The destination node is maintained after this observation.
-    /// </summary>
-    private static PlayerView? FindAboutToCross(ZoneStateNotify state) =>
-        state.Players.FirstOrDefault(p =>
-            p.IsBot
-            && p.PlayerId.EndsWith("-x", StringComparison.Ordinal)
-            && (
-                (
-                    p.ZoneId == ZoneIds.NorthWest
-                    && p.X + ZoneWorldSpec.BotStep >= ZoneWorldSpec.ZoneSplit
-                )
-                || (
-                    p.ZoneId == ZoneIds.NorthEast
-                    && p.X - ZoneWorldSpec.BotStep < ZoneWorldSpec.ZoneSplit
-                )
-            )
-        );
 
     private static string Unique(string prefix) => $"{prefix}-{Guid.NewGuid().ToString("n")[..6]}";
 }

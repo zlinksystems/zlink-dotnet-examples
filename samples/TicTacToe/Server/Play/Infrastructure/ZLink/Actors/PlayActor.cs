@@ -60,6 +60,7 @@ internal sealed class PlayActor(string actorId, IZLinkActorContext context) : IZ
             RememberJoinOperation(operationId);
     }
 
+    // --8<-- [start:doc-join-completed]
     public async ValueTask OnJoinCompletedAsync(
         ZLinkActorJoinCompletion completion,
         CancellationToken cancellationToken
@@ -81,19 +82,19 @@ internal sealed class PlayActor(string actorId, IZLinkActorContext context) : IZ
                     .BoundSession.Send(
                         new JoinGameNotify(reply.Decode<TicTacToeGameJoinRes>().State)
                     )
-                    .Async(cancellationToken);
+                    .Async();
                 break;
 
             case ZLinkActorJoinCompletion.Rejected:
                 await Context
                     .BoundSession.Send(new JoinGameFailedNotify(roomId, "Rejected"))
-                    .Async(cancellationToken);
+                    .Async();
                 break;
 
             case ZLinkActorJoinCompletion.Failed failed:
                 await Context
                     .BoundSession.Send(new JoinGameFailedNotify(roomId, failed.Kind.ToString()))
-                    .Async(cancellationToken);
+                    .Async();
                 break;
         }
 
@@ -101,6 +102,8 @@ internal sealed class PlayActor(string actorId, IZLinkActorContext context) : IZ
         if (_pendingJoins.Count > 0)
             _pendingJoins.Dequeue();
     }
+
+    // --8<-- [end:doc-join-completed]
 
     private bool RememberJoinOperation(ZLinkActorJoinOperationId operationId)
     {
